@@ -1,0 +1,9 @@
+services:
+  app:
+    build: ./app
+    volumes:
+      - ./app:/app
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
