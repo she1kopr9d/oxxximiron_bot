@@ -2,8 +2,10 @@ import aiogram
 import aiogram.types
 import ai
 from aiogram.filters.command import CommandStart, Command
+import logging
 
 router: aiogram.Router = aiogram.Router()
+logger = logging.getLogger(__name__)
 
 TOKENS = 2000
 

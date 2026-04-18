@@ -1,8 +1,7 @@
-import requests
+import httpx
 import config
 import logging
-import asyncio
-from typing import Optional
+import json
 
 YOUR_STATIC_IP = "92.255.170.197"
 PORT = "1234"
@@ -15,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 async def send_message(text: str, tokens: int = 150) -> str:
-    """Отправка сообщения в LLM API и получение ответа"""
+    """Отправка сообщения в LLM API и получение ответа через stream"""
 
     # Проверка на пустое сообщение
     if not text or not text.strip():
@@ -34,71 +33,77 @@ async def send_message(text: str, tokens: int = 150) -> str:
         ],
         "temperature": 0.7,
         "max_tokens": tokens,
-        "stream": False,
+        "stream": True,  # Включаем стриминг
     }
 
-    # Увеличиваем таймауты для долгих ответов
-    # (connect_timeout, read_timeout) - read_timeout увеличен до 300 секунд (5 минут)
-    connect_timeout = 30  # 30 секунд на подключение
-    read_timeout = 300  # 5 минут на чтение ответа
+    # Бесконечный таймаут
+    timeout = httpx.Timeout(connect=30.0, read=None, write=None, pool=None)
 
     try:
-        # Запускаем синхронный запрос в отдельном потоке, чтобы не блокировать event loop
-        response = await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: requests.post(
-                URL,
-                headers=headers,
-                json=payload,
-                timeout=(connect_timeout, read_timeout),
-            ),
-        )
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            full_response = ""
 
-        if response.status_code == 200:
-            result = response.json()
-            try:
-                assistant_message = (
-                    result.get("choices", [{}])[0]
-                    .get("message", {})
-                    .get("content", "")
-                )
-                assistant_message = assistant_message.strip()
-
-                if not assistant_message:
-                    logger.warning(
-                        f"API вернул пустой ответ для текста: {text[:50]}..."
+            async with client.stream(
+                "POST", URL, headers=headers, json=payload
+            ) as response:
+                if response.status_code != 200:
+                    error_text = await response.aread()
+                    logger.error(
+                        f"API ошибка: {response.status_code} - {error_text[:200]}"
                     )
-                    return "🤔 Модель не смогла сгенерировать ответ. Попробуйте переформулировать вопрос."
+                    return f"🔌 Сервер вернул ошибку {response.status_code}"
 
-                return assistant_message
+                # Читаем стрим
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
 
-            except (KeyError, IndexError, AttributeError) as e:
-                logger.error(
-                    f"Ошибка парсинга ответа API: {e}, Response: {result}"
+                    # Убираем "data: " в начале
+                    if line.startswith("data: "):
+                        data = line[6:]
+
+                        # Проверяем конец стрима
+                        if data == "[DONE]":
+                            break
+
+                        try:
+                            chunk = json.loads(data)
+                            # Извлекаем текст из чанка
+                            content = (
+                                chunk.get("choices", [{}])[0]
+                                .get("delta", {})
+                                .get("content", "")
+                            )
+                            if content:
+                                full_response += content
+                        except json.JSONDecodeError as e:
+                            logger.warning(
+                                f"Ошибка парсинга JSON: {e}, строка: {data[:100]}"
+                            )
+                            continue
+
+            # Проверяем, что получили не пустой ответ
+            full_response = full_response.strip()
+            if not full_response:
+                logger.warning(
+                    f"API вернул пустой ответ для текста: {text[:50]}..."
                 )
-                return "⚠️ Ошибка обработки ответа от сервера"
-        else:
-            logger.error(
-                f"API ошибка: {response.status_code} - {response.text[:200]}"
-            )
-            return f"🔌 Сервер вернул ошибку {response.status_code}. Попробуйте позже."
+                return "🤔 Модель не смогла сгенерировать ответ. Попробуйте переформулировать вопрос."
 
-    except requests.exceptions.ConnectTimeout:
-        logger.error(f"Таймаут подключения к API ({connect_timeout} сек)")
-        return f"⏰ Не удалось подключиться к серверу за {connect_timeout} секунд. Попробуйте позже."
+            return full_response
 
-    except requests.exceptions.ReadTimeout:
-        logger.error(f"Таймаут чтения ответа от API ({read_timeout} сек)")
-        return f"⏰ Сервер слишком долго генерирует ответ (больше {read_timeout//60} минут). Попробуйте сократить запрос."
+    except httpx.ConnectTimeout:
+        logger.error("Таймаут подключения к API (30 сек)")
+        return "⏰ Не удалось подключиться к серверу за 30 секунд. Проверьте соединение."
 
-    except requests.exceptions.Timeout:
-        logger.error("Общий таймаут подключения к API")
-        return "⏰ Сервер не отвечает. Попробуйте позже."
+    except httpx.ConnectError as e:
+        logger.error(f"Ошибка подключения к {URL}: {e}")
+        return f"🌐 Не удалось подключиться к серверу {YOUR_STATIC_IP}:{PORT}. Проверьте, запущен ли сервер."
 
-    except requests.exceptions.ConnectionError:
-        logger.error(f"Ошибка подключения к {URL}")
-        return "🌐 Не удалось подключиться к серверу. Проверьте соединение."
+    except httpx.RemoteProtocolError as e:
+        logger.error(f"Сервер разорвал соединение: {e}")
+        return "🔌 Сервер разорвал соединение. Попробуйте еще раз или уменьшите длину запроса."
 
     except Exception as e:
-        logger.error(f"Неожиданная ошибка: {e}")
+        logger.error(f"Неожиданная ошибка: {e}", exc_info=True)
         return "💥 Произошла непредвиденная ошибка. Попробуйте снова."
